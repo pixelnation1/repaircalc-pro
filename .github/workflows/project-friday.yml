@@ -1,0 +1,66 @@
+name: Friday project handoff
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '7 5 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: friday-handoff
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          fetch-depth: 0
+          sparse-checkout: |
+            PROJECT_FRIDAY.md
+          sparse-checkout-cone-mode: false
+      - name: Refresh commit history without running project code
+        shell: bash
+        run: |
+          set -eu
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, re, html
+          p = Path("PROJECT_FRIDAY.md")
+          start, end = "<!-- friday:start -->", "<!-- friday:end -->"
+          doc = p.read_text(encoding="utf-8")
+          if doc.count(start) != 1 or doc.count(end) != 1 or doc.index(start) >= doc.index(end):
+              raise SystemExit("Restore the unique Friday markers before updating")
+          def git(*args):
+              return subprocess.check_output(["git", *args]).decode("utf-8", "replace")
+          rows = []
+          phase = None
+          for line in git("log", "-200", "--first-parent", "--format=%H %cs %s").split("\n"):
+              if not line or len(line.split(" ", 2)) < 3:
+                  continue
+              sha, date, title = line.split(" ", 2)
+              if title.startswith("docs(friday):"):
+                  continue
+              if title.startswith("Merge pull request #"):
+                  body = git("show", "-s", "--format=%b", sha).strip()
+                  if body:
+                      title = body.split("\n")[0]
+              safe = html.escape(title[:160]).replace("@", "&#64;")
+              row = f"- {date} · [{sha[:10]}](https://github.com/pixelnation1/repaircalc-pro/commit/{sha}) · <code>{safe}</code>"
+              if len(rows) < 10:
+                  rows.append(row)
+              if not phase and re.search(r"\bphase\s*[-#]?\s*\d", title, re.I):
+                  phase = row
+              if phase and len(rows) == 10:
+                  break
+          summary = "### Latest phase reference\n\n" + (phase or "No numbered phase in recent titles.") + "\n\n### Recent changes, newest first\n\n" + "\n".join(rows)
+          p.write_text(doc.split(start)[0] + start + "\n" + summary + "\n" + end + doc.split(end)[1], encoding="utf-8")
+          PY
+          if git diff --quiet -- PROJECT_FRIDAY.md; then exit 0; fi
+          git add -- PROJECT_FRIDAY.md
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'docs(friday): refresh project handoff [skip ci]'
+          git push origin HEAD:refs/heads/main
